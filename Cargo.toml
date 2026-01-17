@@ -25,9 +25,17 @@ cortex-m-rt = "0.7.3"
 embassy-executor = { version = "0.9", features = ["arch-cortex-m", "executor-thread", "defmt", "executor-interrupt"] }
 embassy-sync = { version = "0.7" }
 embassy-time = { version = "0.5", features = ["defmt", "defmt-timestamp-uptime"] }
+embassy-futures = "0.1"
 
 cortex-m = { version = "0.7.7" }
 embassy-rp = { version = "0.9", features = ["defmt", "unstable-pac", "time-driver", "critical-section-impl", "rp235xa"] }
+
+smart-leds = "0.4"
+rand = { version = "0.8", default-features = false, features = ["small_rng"] }
+fixed = "1.28"
+fixed-macro = "1.2"
+pio-proc = "0.3"
+pio = "0.3"
 
 [profile.release]
 debug = 2
