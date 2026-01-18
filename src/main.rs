@@ -40,7 +40,7 @@ const NUM_RAINBOW_LEDS: usize = 8;
 const FRAME_MS: u64 = 20;
 
 /// Global brightness (0-255). Adjust this to control overall brightness.
-const GLOBAL_BRIGHTNESS: u8 = 128;
+const GLOBAL_BRIGHTNESS: u8 = 2;
 
 // ============================================================================
 // Color Order Configuration
@@ -176,18 +176,29 @@ const BACKGROUND_COLORS: [(u8, u8, u8); 12] = [
 // Pattern State
 // ============================================================================
 
+/// Pattern mode for each strip
+#[derive(Clone, Copy, PartialEq)]
+enum PatternMode {
+    /// Normal generative pattern (background + rainbow LEDs)
+    Normal,
+    /// Test pattern for color order calibration
+    Test,
+    /// Counting pattern to determine number of LEDs
+    Counting,
+}
+
 /// State for a single strip's pattern
 struct StripPattern {
     /// Indices of LEDs that show rainbow cycling
     rainbow_positions: [usize; NUM_RAINBOW_LEDS],
     /// Background color (r, g, b)
     background: (u8, u8, u8),
-    /// Whether this is a test strip (pin 0 or pin 8)
-    is_test: bool,
+    /// Pattern mode
+    mode: PatternMode,
 }
 
 impl StripPattern {
-    fn new(strip_index: usize, rng: &mut SmallRng, is_test: bool) -> Self {
+    fn new(strip_index: usize, rng: &mut SmallRng, mode: PatternMode) -> Self {
         let mut rainbow_positions = [0usize; NUM_RAINBOW_LEDS];
         for i in 0..NUM_RAINBOW_LEDS {
             loop {
@@ -209,16 +220,16 @@ impl StripPattern {
         Self {
             rainbow_positions,
             background: BACKGROUND_COLORS[strip_index % BACKGROUND_COLORS.len()],
-            is_test,
+            mode,
         }
     }
 
     /// Generate RGB data for this strip at the given frame
     fn generate_rgb(&self, frame: u32, buffer: &mut [RGB8; NUM_LEDS]) {
-        if self.is_test {
-            self.generate_rgb_test(frame, buffer);
-        } else {
-            self.generate_rgb_normal(frame, buffer);
+        match self.mode {
+            PatternMode::Normal => self.generate_rgb_normal(frame, buffer),
+            PatternMode::Test => self.generate_rgb_test(frame, buffer),
+            PatternMode::Counting => self.generate_rgb_counting(buffer),
         }
     }
 
@@ -278,10 +289,10 @@ impl StripPattern {
 
     /// Generate RGBW data for this strip at the given frame
     fn generate_rgbw(&self, frame: u32, buffer: &mut [u32; NUM_LEDS]) {
-        if self.is_test {
-            self.generate_rgbw_test(frame, buffer);
-        } else {
-            self.generate_rgbw_normal(frame, buffer);
+        match self.mode {
+            PatternMode::Normal => self.generate_rgbw_normal(frame, buffer),
+            PatternMode::Test => self.generate_rgbw_test(frame, buffer),
+            PatternMode::Counting => self.generate_rgbw_counting(buffer),
         }
     }
 
@@ -338,6 +349,49 @@ impl StripPattern {
                 _ => (0, 0, 0, 0),
             };
 
+            let (r, g, b, w) = rgbw_with_brightness(r, g, b, w);
+            buffer[i] = RGBW_ORDER.pack(r, g, b, w);
+        }
+    }
+
+    /// Generate RGB counting pattern - groups of 10 LEDs in alternating colors
+    /// Colors cycle: Red(1-10), Green(11-20), Blue(21-30), Yellow(31-40), Cyan(41-50), Magenta(51-60), White(61-70)...
+    fn generate_rgb_counting(&self, buffer: &mut [RGB8; NUM_LEDS]) {
+        const COUNTING_COLORS: [(u8, u8, u8); 7] = [
+            (255, 0, 0),     // Red: 1-10
+            (0, 255, 0),     // Green: 11-20
+            (0, 0, 255),     // Blue: 21-30
+            (255, 255, 0),   // Yellow: 31-40
+            (0, 255, 255),   // Cyan: 41-50
+            (255, 0, 255),   // Magenta: 51-60
+            (255, 255, 255), // White: 61-70
+        ];
+
+        for i in 0..NUM_LEDS {
+            let group = i / 10;
+            let color_idx = group % COUNTING_COLORS.len();
+            let (r, g, b) = COUNTING_COLORS[color_idx];
+            let (r, g, b) = rgb_with_brightness(r, g, b);
+            buffer[i] = RGB8::new(r, g, b);
+        }
+    }
+
+    /// Generate RGBW counting pattern - groups of 10 LEDs in alternating colors
+    fn generate_rgbw_counting(&self, buffer: &mut [u32; NUM_LEDS]) {
+        const COUNTING_COLORS: [(u8, u8, u8, u8); 7] = [
+            (255, 0, 0, 0),     // Red: 1-10
+            (0, 255, 0, 0),     // Green: 11-20
+            (0, 0, 255, 0),     // Blue: 21-30
+            (255, 255, 0, 0),   // Yellow: 31-40
+            (0, 255, 255, 0),   // Cyan: 41-50
+            (255, 0, 255, 0),   // Magenta: 51-60
+            (0, 0, 0, 255),     // White (W channel): 61-70
+        ];
+
+        for i in 0..NUM_LEDS {
+            let group = i / 10;
+            let color_idx = group % COUNTING_COLORS.len();
+            let (r, g, b, w) = COUNTING_COLORS[color_idx];
             let (r, g, b, w) = rgbw_with_brightness(r, g, b, w);
             buffer[i] = RGBW_ORDER.pack(r, g, b, w);
         }
@@ -455,7 +509,6 @@ async fn main(_spawner: Spawner) -> ! {
     info!("RGB strips: pins 0-7, RGBW strips: pins 8-11 (mirrored to 12-15)");
     info!("RGB color order: {:?}", RGB_ORDER.channel_names());
     info!("RGBW color order: {:?}", RGBW_ORDER.channel_names());
-    info!("Test sequences on pin 0 (RGB) and pin 8 (RGBW)");
     info!("");
     info!("=== RGB Test Pattern (Pin 0) ===");
     info!("Cycles every 2 seconds:");
@@ -465,6 +518,12 @@ async fn main(_spawner: Spawner) -> ! {
     info!("  4. All Blue");
     info!("If colors appear wrong, adjust RGB_ORDER constant.");
     info!("");
+    info!("=== RGB Counting Pattern (Pin 1) ===");
+    info!("Groups of 10 LEDs in different colors:");
+    info!("  1-10: Red, 11-20: Green, 21-30: Blue");
+    info!("  31-40: Yellow, 41-50: Cyan, 51-60: Magenta, 61-70: White");
+    info!("Count the lit LEDs to determine actual strip length.");
+    info!("");
     info!("=== RGBW Test Pattern (Pin 8) ===");
     info!("Cycles every 2 seconds:");
     info!("  1. Strip divided into 4 sections: R | G | B | W");
@@ -473,25 +532,32 @@ async fn main(_spawner: Spawner) -> ! {
     info!("  4. All Blue");
     info!("  5. All White");
     info!("If colors appear wrong, adjust RGBW_ORDER constant.");
+    info!("");
+    info!("=== RGBW Counting Pattern (Pin 9) ===");
+    info!("Groups of 10 LEDs in different colors:");
+    info!("  1-10: Red, 11-20: Green, 21-30: Blue");
+    info!("  31-40: Yellow, 41-50: Cyan, 51-60: Magenta, 61-70: White (W)");
 
     let p = embassy_rp::init(Default::default());
 
     let mut rng = SmallRng::seed_from_u64(0x12345678);
 
     // Initialize patterns for all 12 strips
+    // Pin 0: RGB Test, Pin 1: RGB Counting, Pins 2-7: Normal
+    // Pin 8: RGBW Test, Pin 9: RGBW Counting, Pins 10-11: Normal
     let patterns: [StripPattern; 12] = [
-        StripPattern::new(0, &mut rng, true),
-        StripPattern::new(1, &mut rng, false),
-        StripPattern::new(2, &mut rng, false),
-        StripPattern::new(3, &mut rng, false),
-        StripPattern::new(4, &mut rng, false),
-        StripPattern::new(5, &mut rng, false),
-        StripPattern::new(6, &mut rng, false),
-        StripPattern::new(7, &mut rng, false),
-        StripPattern::new(8, &mut rng, true),
-        StripPattern::new(9, &mut rng, false),
-        StripPattern::new(10, &mut rng, false),
-        StripPattern::new(11, &mut rng, false),
+        StripPattern::new(0, &mut rng, PatternMode::Test),
+        StripPattern::new(1, &mut rng, PatternMode::Counting),
+        StripPattern::new(2, &mut rng, PatternMode::Normal),
+        StripPattern::new(3, &mut rng, PatternMode::Normal),
+        StripPattern::new(4, &mut rng, PatternMode::Normal),
+        StripPattern::new(5, &mut rng, PatternMode::Normal),
+        StripPattern::new(6, &mut rng, PatternMode::Normal),
+        StripPattern::new(7, &mut rng, PatternMode::Normal),
+        StripPattern::new(8, &mut rng, PatternMode::Test),
+        StripPattern::new(9, &mut rng, PatternMode::Counting),
+        StripPattern::new(10, &mut rng, PatternMode::Normal),
+        StripPattern::new(11, &mut rng, PatternMode::Normal),
     ];
 
     // Initialize PIO0 for pins 0-3 (RGB strips)
