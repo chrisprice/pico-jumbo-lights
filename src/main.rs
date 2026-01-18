@@ -2,7 +2,9 @@
 //!
 //! Drives 12 LED strips using all available PIO state machines:
 //! - Pins 0-7: RGB strips (8 strips)
-//! - Pins 8-11: RGBW strips (4 strips), hardware mirrored to pins 12-15
+//! - Pins 8-15: RGBW strips (4 data streams mirrored to adjacent pins)
+//!   - Pins 8&9: same data, Pins 10&11: same data
+//!   - Pins 12&13: same data, Pins 14&15: same data
 //!
 //! Each strip has 64 LEDs with generative patterns.
 
@@ -409,7 +411,10 @@ pub struct Ws2812RgbwMirror<'d, P: Instance, const S: usize> {
 }
 
 impl<'d, P: Instance, const S: usize> Ws2812RgbwMirror<'d, P, S> {
-    /// Create a new RGBW driver that outputs to two pins simultaneously
+    /// Create a new RGBW driver that outputs to two consecutive pins simultaneously
+    ///
+    /// Both pins receive the same data, allowing hardware mirroring.
+    /// The pins MUST be consecutive (e.g., pin 8 and pin 9).
     pub fn new(
         pio: &mut embassy_rp::pio::Common<'d, P>,
         mut sm: StateMachine<'d, P, S>,
@@ -418,23 +423,25 @@ impl<'d, P: Instance, const S: usize> Ws2812RgbwMirror<'d, P, S> {
         mirror_pin: Peri<'d, impl embassy_rp::pio::PioPin>,
     ) -> Self {
         // Build the PIO program using pio crate
-        let side_set = pio::SideSet::new(false, 1, false);
+        // Use 2-bit side-set to drive both pins simultaneously
+        let side_set = pio::SideSet::new(false, 2, false);
         let mut a: pio::Assembler<32> = pio::Assembler::new_with_side_set(side_set);
 
         let mut wrap_target = a.label();
         let mut wrap_source = a.label();
         let mut do_zero = a.label();
 
-        a.set_with_side_set(pio::SetDestination::PINDIRS, 1, 0);
+        // Set both pins as outputs (PINDIRS = 0b11 = 3)
+        a.set_with_side_set(pio::SetDestination::PINDIRS, 3, 0);
         a.bind(&mut wrap_target);
-        // T3 cycles: output bit, side low
+        // T3 cycles: output bit, side low (both pins low = 0b00 = 0)
         a.out_with_delay_and_side_set(pio::OutDestination::X, 1, 2, 0);
-        // T1 cycles: if bit is 0, jump to do_zero, side high
-        a.jmp_with_delay_and_side_set(pio::JmpCondition::XIsZero, &mut do_zero, 1, 1);
-        // T2 cycles: bit is 1, stay high
-        a.jmp_with_delay_and_side_set(pio::JmpCondition::Always, &mut wrap_target, 4, 1);
+        // T1 cycles: if bit is 0, jump to do_zero, side high (both pins high = 0b11 = 3)
+        a.jmp_with_delay_and_side_set(pio::JmpCondition::XIsZero, &mut do_zero, 1, 3);
+        // T2 cycles: bit is 1, stay high (both pins high = 0b11 = 3)
+        a.jmp_with_delay_and_side_set(pio::JmpCondition::Always, &mut wrap_target, 4, 3);
         a.bind(&mut do_zero);
-        // T2 cycles: bit is 0, go low
+        // T2 cycles: bit is 0, go low (both pins low = 0b00 = 0)
         a.nop_with_delay_and_side_set(4, 0);
         a.bind(&mut wrap_source);
 
@@ -447,7 +454,8 @@ impl<'d, P: Instance, const S: usize> Ws2812RgbwMirror<'d, P, S> {
         let mut cfg = Config::default();
         cfg.set_out_pins(&[&out_pin]);
         cfg.set_set_pins(&[&out_pin, &mirror]);
-        cfg.use_program(&prg, &[&out_pin]);
+        // Side-set controls both pins (must be consecutive)
+        cfg.use_program(&prg, &[&out_pin, &mirror]);
 
         // Clock config for 800kHz WS2812
         let clock_freq = U24F8::from_num(embassy_rp::clocks::clk_sys_freq() / 1000);
@@ -506,7 +514,7 @@ bind_interrupts!(struct Irqs2 {
 #[embassy_executor::main]
 async fn main(_spawner: Spawner) -> ! {
     info!("Starting PIO LED controller");
-    info!("RGB strips: pins 0-7, RGBW strips: pins 8-11 (mirrored to 12-15)");
+    info!("RGB strips: pins 0-7, RGBW strips: pins 8-15 (adjacent pairs mirrored)");
     info!("RGB color order: {:?}", RGB_ORDER.channel_names());
     info!("RGBW color order: {:?}", RGBW_ORDER.channel_names());
     info!("");
@@ -524,7 +532,7 @@ async fn main(_spawner: Spawner) -> ! {
     info!("  31-40: Yellow, 41-50: Cyan, 51-60: Magenta, 61-70: White");
     info!("Count the lit LEDs to determine actual strip length.");
     info!("");
-    info!("=== RGBW Test Pattern (Pin 8) ===");
+    info!("=== RGBW Test Pattern (Pins 8&9) ===");
     info!("Cycles every 2 seconds:");
     info!("  1. Strip divided into 4 sections: R | G | B | W");
     info!("  2. All Red");
@@ -533,7 +541,7 @@ async fn main(_spawner: Spawner) -> ! {
     info!("  5. All White");
     info!("If colors appear wrong, adjust RGBW_ORDER constant.");
     info!("");
-    info!("=== RGBW Counting Pattern (Pin 9) ===");
+    info!("=== RGBW Counting Pattern (Pins 10&11) ===");
     info!("Groups of 10 LEDs in different colors:");
     info!("  1-10: Red, 11-20: Green, 21-30: Blue");
     info!("  31-40: Yellow, 41-50: Cyan, 51-60: Magenta, 61-70: White (W)");
@@ -592,7 +600,8 @@ async fn main(_spawner: Spawner) -> ! {
     let mut rgb6 = PioWs2812::<_, _, NUM_LEDS, Grb>::new(&mut common1, sm1_2, p.DMA_CH6, p.PIN_6, &program1);
     let mut rgb7 = PioWs2812::<_, _, NUM_LEDS, Grb>::new(&mut common1, sm1_3, p.DMA_CH7, p.PIN_7, &program1);
 
-    // Initialize PIO2 for pins 8-11 with mirrors to 12-15 (RGBW strips)
+    // Initialize PIO2 for pins 8-15 (RGBW strips with adjacent pin mirroring)
+    // Each state machine drives two consecutive pins with the same data
     let Pio {
         common: mut common2,
         sm0: sm2_0,
@@ -602,10 +611,10 @@ async fn main(_spawner: Spawner) -> ! {
         ..
     } = Pio::new(p.PIO2, Irqs2);
 
-    let mut rgbw8 = Ws2812RgbwMirror::new(&mut common2, sm2_0, p.DMA_CH8, p.PIN_8, p.PIN_12);
-    let mut rgbw9 = Ws2812RgbwMirror::new(&mut common2, sm2_1, p.DMA_CH9, p.PIN_9, p.PIN_13);
-    let mut rgbw10 = Ws2812RgbwMirror::new(&mut common2, sm2_2, p.DMA_CH10, p.PIN_10, p.PIN_14);
-    let mut rgbw11 = Ws2812RgbwMirror::new(&mut common2, sm2_3, p.DMA_CH11, p.PIN_11, p.PIN_15);
+    let mut rgbw8 = Ws2812RgbwMirror::new(&mut common2, sm2_0, p.DMA_CH8, p.PIN_8, p.PIN_9);
+    let mut rgbw9 = Ws2812RgbwMirror::new(&mut common2, sm2_1, p.DMA_CH9, p.PIN_10, p.PIN_11);
+    let mut rgbw10 = Ws2812RgbwMirror::new(&mut common2, sm2_2, p.DMA_CH10, p.PIN_12, p.PIN_13);
+    let mut rgbw11 = Ws2812RgbwMirror::new(&mut common2, sm2_3, p.DMA_CH11, p.PIN_14, p.PIN_15);
 
     // LED data buffers
     let mut rgb_buffers: [[RGB8; NUM_LEDS]; 8] = [[RGB8::default(); NUM_LEDS]; 8];
